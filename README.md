@@ -1,51 +1,69 @@
-# DevOps & Testing Portfolio: E-Commerce Microservices
+# Repair orders for property management: a tested delivery pipeline
 
-[![CI/CD Pipeline](https://github.com/usmanazam747/devops-testing-portfolio/actions/workflows/ci-cd-enhanced.yml/badge.svg)](https://github.com/usmanazam747/devops-testing-portfolio/actions/workflows/ci-cd-enhanced.yml)
+[![CI](https://github.com/usmanazam747/devops-testing-portfolio/actions/workflows/ci.yml/badge.svg)](https://github.com/usmanazam747/devops-testing-portfolio/actions/workflows/ci.yml)
 
-A small e-commerce backend used to practise CI/CD and test automation end to end: two services in different languages, each tested at several levels and built into Docker images by a GitHub Actions pipeline.
+Two small services in two languages, and a pipeline that publishes only what it has tested as a whole. The scenario: a tenant reports a repair, the property manager gets a quote, and expensive orders need the owner's approval. All data is invented.
 
-## What is in the repo
-
-| Part | Stack | Status |
-|---|---|---|
-| `services/user-service` | Python, Flask, PostgreSQL, Redis | Implemented, unit + integration + load tested |
-| `services/product-service` | Java 17, Spring Boot, Maven | Implemented, unit tested (JUnit, JaCoCo coverage) |
-| `tests/unit` | pytest | Runs in CI with coverage |
-| `tests/integration` | pytest + requests against the running user service | Runs in CI |
-| `tests/performance` | Locust (50 users, 2 min) | Runs in CI, HTML/CSV report as artifact |
-| `tests/e2e`, `tests/robot-framework` | Selenium, Robot Framework | Drafted; disabled in CI until a frontend exists |
-| `.github/workflows/ci-cd-enhanced.yml` | GitHub Actions | Main pipeline |
-| `.gitlab-ci.yml` | GitLab CI | Alternative pipeline definition |
-
-## CI/CD pipeline (GitHub Actions)
-
-1. **Code quality and security:** Pylint, Flake8, Black, Bandit, Safety
-2. **Python unit tests** with Postgres and Redis service containers, coverage report
-3. **Java unit tests** with Maven and JaCoCo coverage
-4. **Integration tests** against the running user service, after a health check
-5. **Docker images** for both services, built with Buildx and pushed to GitHub Container Registry
-6. **Performance tests** with Locust against the user service
-7. **Deploy staging / production:** placeholder jobs (environments and gates defined, no target yet)
-
-## Run locally
-
-```bash
-docker compose up -d postgres redis user-service product-service
-./ci-cd/scripts/run-all-tests.sh
+```mermaid
+flowchart LR
+  A[Accounts, Python<br/>lint, security rules,<br/>vulnerability scan, tests] --> S
+  B[Repairs, Java<br/>tests, coverage gate] --> S
+  S[Build both images<br/>start with Postgres] --> T[System tests] --> L[Load check] --> P[Publish the same images<br/>main only]
 ```
 
-- User API: http://localhost:5000 (health: `/health`)
-- Product API: http://localhost:8080 (health: `/actuator/health`)
+Every step blocks the next one. Nothing is allowed to fail quietly.
 
-## Docs
+## The services
 
-See [`docs/`](docs/) for getting started, environment setup and the API documentation.
+| Service | Stack | Job |
+|---|---|---|
+| `accounts` | Python, Flask, SQLAlchemy | Registration, login, signed tokens with a role |
+| `repairs` | Java 17, Spring Boot, Spring Security | Repair orders and their approval rules |
 
-## Next steps
+An order moves only forward: `REPORTED` → `QUOTED` → `APPROVED` → `DONE`.
 
-- Order service (Node.js) and a React frontend, then enable the E2E and Robot Framework suites
-- Real staging deployment target behind the existing environment gates
+| | Tenant | Manager | Owner |
+|---|---|---|---|
+| Report a repair | yes | yes | yes |
+| See orders | own only | all | all |
+| Enter a quote, mark as done | no | yes | no |
+| Approve up to 1,000 EUR | no | yes | yes |
+| Approve above 1,000 EUR | no | no | yes |
 
-## Contact
+## Decisions
 
-Muhammad Usman · [LinkedIn](https://www.linkedin.com/in/usmanazam74) · [GitHub](https://github.com/usmanazam747)
+- **Test the images, then publish those images.** The system job builds once. The published image is the one that passed, not a second build.
+- **Locked Python dependencies with hashes.** An earlier version of this repo broke without a code change: SQLAlchemy was not pinned, a new release switched its default Postgres driver, and the tests could no longer start.
+- **No default secrets.** A missing or short `JWT_SECRET` stops the accounts service at start. CI creates new random secrets for each run.
+- **Someone else's order returns 404, not 403**, so the answer does not reveal that it exists.
+- **The approval limit lives in the order itself** (`Repair.java`), not in the web layer, so no future endpoint can skip it.
+- **The load check is a smoke alarm**: 20 users for 30 seconds, no errors allowed, 95th percentile under 500 ms. It does not measure capacity.
+
+## Run it
+
+Needs Docker.
+
+```bash
+cp .env.example .env   # then put your own values in it
+docker compose up --build --wait
+```
+
+Accounts: http://localhost:5000, repairs: http://localhost:8080. The demo staff users are `demo-manager` and `demo-owner`, with the `DEMO_PASSWORD` you set.
+
+Tests for each part:
+
+```bash
+pip install --require-hashes -r accounts/requirements-dev.txt
+pytest                                  # accounts
+(cd repairs && mvn verify)              # repairs
+set -a; . ./.env; set +a
+pytest system-tests/test_system.py      # needs the running system
+```
+
+## Limits
+
+- The pipeline ends at the image registry. There is no hosted environment, so there is no deploy step.
+- Both services share one token secret. With more services, a key pair is better, so only `accounts` can sign.
+- A role change takes effect in `repairs` when the token expires, after one hour at most.
+- Only the Python dependencies are scanned for known vulnerabilities, not the Java ones or the base images.
+- Tables are created by the services at start. A real system needs versioned migrations.
